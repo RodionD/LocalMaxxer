@@ -1,23 +1,71 @@
 name: Release builds
 
 on:
+  push:
+    tags:
+      - "v*-igpu*"
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to attach the builds to, for example v0.1.0
+        description: Release tag to create/attach builds to (e.g. v0.4.0-igpu.1)
         required: true
+        default: v0.4.0-igpu.1
 
 permissions:
   contents: write
 
 env:
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
   GLSLANG: "16.6.0"
 
 jobs:
+  prepare-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Determine tag and ensure pre-release exists
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_TAG:-$REF_NAME}}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          cat <<'NOTES' > /tmp/notes.md
+          Preview build based on **LocalMaxxer v0.4.0** + [PR #41](https://github.com/LocalMaxxer/LocalMaxxer/pull/41) (`feat/integrated-gpu-vulkan`, commit `bfe83b2`, related to [Issue #31](https://github.com/LocalMaxxer/LocalMaxxer/issues/31)) for testing Vulkan compute on integrated GPUs (AMD Radeon 780M / 860M / 890M / Strix Halo, Intel Arc iGPUs, etc.).
+
+          ### Included changes (PR #41, rebased on v0.4.0)
+          - Prefer integrated GPUs over software Vulkan devices (such as `llvmpipe`) in `HwReport::primary_gpu()`.
+          - Enable Vulkan compute on capable integrated GPUs in `compute_gpu()` (`int8_dot_accel || coop_matrix_usable()`, `>= 4 GiB` usable VRAM, `>= 15 GiB` system RAM or `>= 8 GiB` VRAM carve-out), preserving `LMX_BUILTIN` and adding `LMX_IGPU=0|1` override.
+          - Account for shared UMA memory in `tuner` / `general::judge` planning so VRAM and RAM are not double-counted, and cap iGPU `free_vram()` at available RAM minus 3 GiB.
+          - Label integrated GPU tiers as `iGPU` and suppress the narrow PCIe link warning on iGPUs.
+
+          ### Fork preview extra (not part of PR #41)
+          - Removed the `780px` max-width constraint on chat messages/composer in `app/ui/styles.css` for wider windows.
+
+          ### Testing notes
+          - Force CPU fallback on iGPU: `LMX_IGPU=0`
+          - Force-enable Vulkan on an iGPU below auto-enable thresholds: `LMX_IGPU=1`
+          - Test v0.4.0 built-in race path: `LMX_BUILTIN=1`
+          - Feedback & benchmark reports welcome on [LocalMaxxer/LocalMaxxer#41](https://github.com/LocalMaxxer/LocalMaxxer/pull/41) or [LocalMaxxer/LocalMaxxer#31](https://github.com/LocalMaxxer/LocalMaxxer/issues/31).
+          NOTES
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$SHA" \
+              --prerelease \
+              --title "LocalMaxxer $TAG (iGPU Vulkan preview)" \
+              --notes-file /tmp/notes.md
+          fi
+
   linux-x64:
+    needs: prepare-release
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -28,48 +76,54 @@ jobs:
           mkdir -p /tmp/glslang && tar -xzf /tmp/glslang.tgz -C /tmp/glslang
           echo "LMX_GLSLANG=/tmp/glslang/bin/glslang" >> "$GITHUB_ENV"
       - name: Build and package
-        run: bash scripts/package-linux.sh
+        run: |
+          bash scripts/package-linux.sh
+          cp engine/target/release/lmx-engine release/lmx-engine-linux-x64
+          strip release/lmx-engine-linux-x64 2>/dev/null || true
+          (cd release && sha256sum lmx-engine-linux-x64 > lmx-engine-linux-x64.sha256)
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" release/LocalMaxxer-linux-x64.tar.gz release/LocalMaxxer-linux-x64.tar.gz.sha256 release/LocalMaxxer-linux-x64.run --clobber
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            release/LocalMaxxer-linux-x64.tar.gz \
+            release/LocalMaxxer-linux-x64.tar.gz.sha256 \
+            release/LocalMaxxer-linux-x64.run \
+            release/lmx-engine-linux-x64 \
+            release/lmx-engine-linux-x64.sha256 \
+            --clobber
 
-  macos:
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - chip: arm64
-            target: aarch64-apple-darwin
-          - chip: x64
-            target: x86_64-apple-darwin
+  windows-x64:
+    needs: prepare-release
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Rust target
-        run: rustup target add ${{ matrix.target }}
       - name: glslang
+        shell: powershell
         run: |
-          curl -fsSL -o /tmp/glslang.tgz "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG/glslang-$GLSLANG-macos-universal-release.tar.gz"
-          echo "4f8c05f2888a73ed0b7b274bc524af9130e09ae94b43c0f3f9ed83cfae852834  /tmp/glslang.tgz" | shasum -a 256 -c -
-          mkdir -p /tmp/glslang && tar -xzf /tmp/glslang.tgz -C /tmp/glslang
-          echo "LMX_GLSLANG=/tmp/glslang/bin/glslang" >> "$GITHUB_ENV"
-      - name: Signing certificate
-        env:
-          P12: ${{ secrets.MAC_SIGN_P12 }}
-          PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
-        run: |
-          if [ -z "$P12" ] || [ -z "$PASSWORD" ]; then
-            echo "::error::Add the secrets MAC_SIGN_P12 and MAC_SIGN_PASSWORD under Settings, Secrets and variables, Actions. Then run this job again."
-            exit 1
-          fi
-          printf '%s' "$P12" | base64 -D > "$RUNNER_TEMP/sign.p12"
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:RUNNER_TEMP\glslang.zip"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/KhronosGroup/glslang/releases/download/$env:GLSLANG/glslang-$env:GLSLANG-windows-x86_64-release.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b") {
+            throw "glslang sha256 mismatch: $hash"
+          }
+          $dir = "$env:RUNNER_TEMP\glslang"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $bin = Get-ChildItem -Path $dir -Recurse -Include glslang.exe,glslangValidator.exe | Select-Object -First 1
+          if (-not $bin) { throw "glslang.exe not found in archive" }
+          "LMX_GLSLANG=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build and package
-        env:
-          LMX_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
-          LMX_CHIP: ${{ matrix.chip }}
-        run: LMX_SIGN_P12="$RUNNER_TEMP/sign.p12" bash scripts/package-macos.sh
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
       - name: Upload to the release
+        shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" release/LocalMaxxer-macos-${{ matrix.chip }}.dmg release/LocalMaxxer-macos-${{ matrix.chip }}.dmg.sha256 --clobber
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $files = @(Get-ChildItem -Path release -File | ForEach-Object { $_.FullName })
+          gh release upload $env:TAG -R $env:GITHUB_REPOSITORY @files --clobber
